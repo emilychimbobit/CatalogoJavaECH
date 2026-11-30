@@ -1,4 +1,4 @@
-name: Catálogo Java · CI/CD
+name: Catálogo Java · CI
 
 on:
   pull_request:
@@ -6,11 +6,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      deploy:
-        description: Desplegar el ZIP en AWS Lambda
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -35,7 +30,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p build-ci/classes
-          javac -encoding UTF-8 -d build-ci/classes src/academy/aws/*.java
+          mvn -B package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=$PWD/build-ci/package/lib
+          cp -r target/classes/. build-ci/classes/
           find build-ci/classes -type f -name '*.class' -print
 
       - name: Empaquetar JAR y ZIP de despliegue
@@ -55,8 +51,8 @@ jobs:
         shell: bash
         run: |
           export PRODUCTOS_FILE_PATH="$PWD/build-ci/productos-demo.txt"
-          java -cp build-ci/catalogo-lambda.jar academy.aws.DemoLocal 40 con-prefijo
-          java -cp build-ci/verificado/lib/catalogo.jar academy.aws.DemoLocal 41 sin-prefijo
+          java -cp 'build-ci/package/lib/*' academy.aws.DemoLocal 40 con-prefijo
+          java -cp 'build-ci/verificado/lib/*' academy.aws.DemoLocal 41 sin-prefijo
 
       - name: Probar GET con el mismo evento que API Gateway
         shell: bash
@@ -90,7 +86,26 @@ jobs:
           JAVA
 
           PRODUCTOS_FILE_PATH="$PWD/build-ci/productos-prueba.txt" \
-            java -cp build-ci/verificado/lib/catalogo.jar build-ci/VerificarCatalogo.java
+            java -cp 'build-ci/verificado/lib/*' build-ci/VerificarCatalogo.java
+
+      - name: Probar evento ALB
+        shell: bash
+        run: |
+          cat > build-ci/VerificarALB.java <<'JAVA'
+          import academy.aws.CatalogoHandler;
+          import java.util.Map;
+          class VerificarALB {
+              public static void main(String[] args) {
+                  var respuesta = new CatalogoHandler().handleRequest(Map.of(
+                      "httpMethod", "GET", "path", "/productos/1",
+                      "requestContext", Map.of("elb", Map.of("targetGroupArn", "test"))));
+                  if (!Integer.valueOf(200).equals(respuesta.get("statusCode"))
+                      || !"200 OK".equals(respuesta.get("statusDescription")))
+                      throw new AssertionError(respuesta);
+              }
+          }
+          JAVA
+          java -cp 'build-ci/verificado/lib/*' build-ci/VerificarALB.java
 
       - name: Publicar el ZIP listo para Lambda
         uses: actions/upload-artifact@v7
@@ -100,88 +115,3 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Guardar JAR para carga manual en Lambda
-        uses: actions/upload-artifact@v4
-        with:
-          name: catalogo-lambda-jar
-          path: build-ci/catalogo-lambda.jar
-          if-no-files-found: error
-          retention-days: 7
-
-  cd:
-    name: Desplegar y verificar Lambda
-    if: >-
-      ${{ github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != '' &&
-          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy)) }}
-    needs: ci
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    permissions:
-      id-token: write
-      contents: read
-
-    concurrency:
-      group: catalogo-lambda-deploy
-      cancel-in-progress: false
-
-    env:
-      LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
-      AWS_PAGER: ''
-
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: catalogo-lambda.zip
-          skip-decompress: true
-
-      - name: Verificar ZIP descargado
-        shell: bash
-        run: |
-          unzip -t catalogo-lambda.zip
-          unzip -Z -1 catalogo-lambda.zip > contenido-zip.txt
-          grep -Fx 'lib/catalogo.jar' contenido-zip.txt
-
-      - uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Configurar Handler
-        shell: bash
-        run: |
-          aws lambda update-function-configuration \
-            --function-name "${LAMBDA_FUNCTION_NAME:?Configura LAMBDA_FUNCTION_NAME}" \
-            --handler 'academy.aws.CatalogoHandler::handleRequest'
-          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"
-
-      - name: Desplegar ZIP
-        shell: bash
-        run: |
-          aws lambda update-function-code \
-            --function-name "$LAMBDA_FUNCTION_NAME" \
-            --zip-file fileb://catalogo-lambda.zip \
-            --query '{Funcion:FunctionName,Huella:CodeSha256}'
-          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"
-
-      - name: Verificar configuración desplegada
-        shell: bash
-        run: |
-          aws lambda get-function-configuration \
-            --function-name "$LAMBDA_FUNCTION_NAME" \
-            --query '{Runtime:Runtime,Handler:Handler,Estado:State,UltimaActualizacion:LastUpdateStatus,CodeSha256:CodeSha256}'
-
-      - name: Comprobar Lambda desplegada
-        shell: bash
-        run: |
-          aws lambda invoke \
-            --function-name "$LAMBDA_FUNCTION_NAME" \
-            --cli-binary-format raw-in-base64-out \
-            --payload '{"version":"2.0","routeKey":"GET /productos/{id}","requestContext":{"http":{"method":"GET"}},"pathParameters":{"id":"1"}}' \
-            respuesta.json > invocacion.json
-
-          cat invocacion.json
-          cat respuesta.json
-
-          jq -e '.StatusCode == 200 and (has("FunctionError") | not)' invocacion.json
-          jq -e '.statusCode == 200 and (.body | fromjson | .id == 1)' respuesta.json
