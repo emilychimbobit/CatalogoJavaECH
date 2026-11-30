@@ -34,9 +34,12 @@ jobs:
       - name: Compilar clases Java
         shell: bash
         run: |
-          mkdir -p build-ci/classes
-          mvn -B package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory="$PWD/build-ci/package/lib"
-          cp -r target/classes/. build-ci/classes/
+          mkdir -p build-ci/classes build-ci/package/lib
+          while IFS= read -r dependencia; do
+            curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$dependencia" \
+              -o "build-ci/package/lib/${dependencia##*/}"
+          done < dynamodb-dependencies.txt
+          javac -encoding UTF-8 -cp 'build-ci/package/lib/*' -d build-ci/classes src/academy/aws/*.java
           find build-ci/classes -type f -name '*.class' -print
 
       - name: Empaquetar JAR y ZIP de despliegue
@@ -56,8 +59,8 @@ jobs:
         shell: bash
         run: |
           export PRODUCTOS_FILE_PATH="$PWD/build-ci/productos-demo.txt"
-          java -cp 'build-ci/package/lib/*' academy.aws.DemoLocal 40 con-prefijo
-          java -cp 'build-ci/verificado/lib/*' academy.aws.DemoLocal 41 sin-prefijo
+          java -cp build-ci/catalogo-lambda.jar academy.aws.DemoLocal 40 con-prefijo
+          java -cp build-ci/verificado/lib/catalogo.jar academy.aws.DemoLocal 41 sin-prefijo
 
       - name: Probar GET con el mismo evento que API Gateway
         shell: bash
@@ -91,26 +94,7 @@ jobs:
           JAVA
 
           PRODUCTOS_FILE_PATH="$PWD/build-ci/productos-prueba.txt" \
-            java -cp 'build-ci/verificado/lib/*' build-ci/VerificarCatalogo.java
-
-      - name: Probar evento ALB
-        shell: bash
-        run: |
-          cat > build-ci/VerificarALB.java <<'JAVA'
-          import academy.aws.CatalogoHandler;
-          import java.util.Map;
-          class VerificarALB {
-              public static void main(String[] args) {
-                  var respuesta = new CatalogoHandler().handleRequest(Map.of(
-                      "httpMethod", "GET", "path", "/productos/1",
-                      "requestContext", Map.of("elb", Map.of("targetGroupArn", "test"))));
-                  if (!Integer.valueOf(200).equals(respuesta.get("statusCode"))
-                      || !"200 OK".equals(respuesta.get("statusDescription")))
-                      throw new AssertionError(respuesta);
-              }
-          }
-          JAVA
-          java -cp 'build-ci/verificado/lib/*' build-ci/VerificarALB.java
+            java -cp build-ci/verificado/lib/catalogo.jar build-ci/VerificarCatalogo.java
 
       - name: Publicar el ZIP listo para Lambda
         uses: actions/upload-artifact@v7

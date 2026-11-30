@@ -13,6 +13,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class CatalogoHandler {
+    static final String TABLA_DYNAMODB = System.getenv("DYNAMODB_TABLE_NAME");
     private static final String TEXTO_JSON = "\"(?:\\\\(?:[\"\\\\/bfnrt]|u[0-9a-fA-F]{4})|[^\"\\\\\\x00-\\x1f])*\"";
     private static final String NUMERO_JSON = "-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?";
     private static final Pattern CAMPO_JSON = Pattern.compile(
@@ -32,21 +33,12 @@ public final class CatalogoHandler {
     );
 
     public Map<String, Object> handleRequest(Map<String, Object> evento) {
-        if (SecretosCatalogo.esConsultaDeEstado(evento)) {
+        /*if (SecretosCatalogo.esConsultaDeEstado(evento)) {
     return SecretosCatalogo.verificarAcceso()
         ? respuesta(200, "{\"integracion\":\"lista\"}")
         : respuesta(503, "{\"integracion\":\"no_disponible\"}");
-}
-        var resultado = new LinkedHashMap<>(procesarEvento(evento));
-        if (evento != null && evento.get("requestContext") instanceof Map<?, ?> contexto && contexto.containsKey("elb")) {
-            int estado = (Integer) resultado.get("statusCode");
-            resultado.put("statusDescription", estado + " " + switch (estado) {
-                case 200 -> "OK"; case 201 -> "Created"; case 400 -> "Bad Request";
-                case 404 -> "Not Found"; case 405 -> "Method Not Allowed"; case 409 -> "Conflict";
-                case 503 -> "Service Unavailable"; default -> "Internal Server Error";
-            });
-        }
-        return resultado;
+}*/
+        return procesarEvento(evento);
     }
 
     // Las operaciones sobre el TXT comparten un bloqueo dentro de esta JVM.
@@ -60,8 +52,8 @@ public final class CatalogoHandler {
             };
         } catch (IllegalArgumentException excepcion) {
             return respuesta(400, errorJson(excepcion.getMessage()));
-        } catch (software.amazon.awssdk.core.exception.SdkException excepcion) {
-            System.err.println("DynamoDB: " + excepcion.getClass().getSimpleName());
+        } catch (DynamoCatalogo.NoDisponible excepcion) {
+            System.err.println("DynamoDB: " + excepcion.getCause().getClass().getSimpleName());
             return respuesta(503, errorJson("DynamoDB no disponible"));
         } catch (IOException excepcion) {
             return respuesta(500, errorJson("No se pudo leer o guardar el archivo de productos"));
@@ -70,13 +62,13 @@ public final class CatalogoHandler {
 
     private static Map<String, Object> consultar(Map<String, Object> evento) throws IOException {
         String id = obtenerId(evento);
-        if (DynamoCatalogo.habilitado()) {
+        if (usaDynamoDB()) {
             if (id == null && !esRutaDeProducto(evento)) {
                 var productos = DynamoCatalogo.listar().stream().map(CatalogoHandler::productoDynamo).toList();
                 return respuesta(200, "[" + String.join(",", productos) + "]");
             }
             var item = DynamoCatalogo.consultar(validarId(id));
-            return item.isEmpty() ? respuesta(404, errorJson("Producto no encontrado")) : respuesta(200, productoDynamo(item));
+            return item == null ? respuesta(404, errorJson("Producto no encontrado")) : respuesta(200, productoDynamo(item));
         }
         if (id == null && !esRutaDeProducto(evento)) {
             var catalogo = new LinkedHashMap<String, String>();
@@ -100,7 +92,7 @@ public final class CatalogoHandler {
         var campos = leerCuerpo(evento);
         String id = validarId(valorId(campos));
         Producto nuevo = construirProducto(id, campos);
-        if (DynamoCatalogo.habilitado()) {
+        if (usaDynamoDB()) {
             return DynamoCatalogo.guardar(id, nuevo.nombre(), nuevo.precio(), true)
                 ? respuesta(201, nuevo.aJson()) : respuesta(409, errorJson("Ya existe un producto con ese ID"));
         }
@@ -121,7 +113,7 @@ public final class CatalogoHandler {
             throw new IllegalArgumentException("Envía el ID en la URL y solo nombre y precio en el cuerpo");
         }
         Producto actualizado = construirProducto(id, campos);
-        if (DynamoCatalogo.habilitado()) {
+        if (usaDynamoDB()) {
             return DynamoCatalogo.guardar(id, actualizado.nombre(), actualizado.precio(), false)
                 ? respuesta(200, actualizado.aJson()) : respuesta(404, errorJson("Producto no encontrado"));
         }
@@ -135,8 +127,12 @@ public final class CatalogoHandler {
         return respuesta(200, actualizado.aJson());
     }
 
-    private static String productoDynamo(Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> item) {
-        return new Producto(validarId(item.get("id").s()), item.get("nombre").s(), item.get("precio").n()).aJson();
+    private static boolean usaDynamoDB() {
+        return TABLA_DYNAMODB != null && !TABLA_DYNAMODB.isBlank();
+    }
+
+    private static String productoDynamo(DynamoCatalogo.Producto item) {
+        return new Producto(validarId(item.id()), item.nombre(), item.precio()).aJson();
     }
 
     private static String obtenerId(Map<String, Object> evento) {
@@ -147,12 +143,6 @@ public final class CatalogoHandler {
         if (evento != null && evento.get("queryStringParameters") instanceof Map<?, ?> consulta
                 && consulta.get("id") instanceof String id) {
             return id;
-        }
-        if (evento != null) {
-            Object path = evento.getOrDefault("rawPath", evento.get("path"));
-            if (path instanceof String ruta && ruta.startsWith("/productos/")) {
-                return ruta.substring("/productos/".length());
-            }
         }
         return null;
     }
@@ -188,9 +178,6 @@ public final class CatalogoHandler {
 
     private static Map<String, String> leerCuerpo(Map<String, Object> evento) {
         if (evento != null && evento.get("body") instanceof String cuerpo) {
-            if (Boolean.TRUE.equals(evento.get("isBase64Encoded"))) {
-                cuerpo = new String(java.util.Base64.getDecoder().decode(cuerpo), StandardCharsets.UTF_8);
-            }
             return leerObjetoJson(cuerpo);
         }
         throw new IllegalArgumentException("Envía el producto como JSON raw en el body");
