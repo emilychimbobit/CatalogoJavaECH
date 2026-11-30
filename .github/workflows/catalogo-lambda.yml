@@ -34,8 +34,12 @@ jobs:
       - name: Compilar clases Java
         shell: bash
         run: |
-          mkdir -p build-ci/classes
-          javac -encoding UTF-8 -d build-ci/classes src/academy/aws/*.java
+          mkdir -p build-ci/classes build-ci/package/lib
+          while IFS= read -r dependencia; do
+            curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$dependencia" \
+              -o "build-ci/package/lib/${dependencia##*/}"
+          done < dynamodb-dependencies.txt
+          javac -encoding UTF-8 -cp 'build-ci/package/lib/*' -d build-ci/classes src/academy/aws/*.java
           find build-ci/classes -type f -name '*.class' -print
 
       - name: Empaquetar JAR y ZIP de despliegue
