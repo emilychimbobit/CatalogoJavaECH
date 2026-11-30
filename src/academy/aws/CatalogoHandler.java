@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -38,7 +39,31 @@ public final class CatalogoHandler {
         ? respuesta(200, "{\"integracion\":\"lista\"}")
         : respuesta(503, "{\"integracion\":\"no_disponible\"}");
 }*/
+        if (evento != null && evento.get("requestContext") instanceof Map<?, ?> contexto
+                && contexto.containsKey("elb")) {
+            return procesarEventoAlb(evento);
+        }
         return procesarEvento(evento);
+    }
+
+    private static Map<String, Object> procesarEventoAlb(Map<String, Object> evento) {
+        var solicitud = new LinkedHashMap<>(evento);
+        if (evento.get("path") instanceof String ruta && ruta.startsWith("/productos/")) {
+            solicitud.put("routeKey", evento.get("httpMethod") + " /productos/{id}");
+            solicitud.put("pathParameters", Map.of("id", ruta.substring("/productos/".length())));
+        }
+        Map<String, Object> resultado;
+        try {
+            if (Boolean.TRUE.equals(evento.get("isBase64Encoded")) && evento.get("body") instanceof String cuerpo) {
+                solicitud.put("body", new String(Base64.getDecoder().decode(cuerpo), StandardCharsets.UTF_8));
+            }
+            resultado = procesarEvento(solicitud);
+        } catch (IllegalArgumentException excepcion) {
+            resultado = respuesta(400, errorJson("El cuerpo Base64 no es válido"));
+        }
+        var respuestaAlb = new LinkedHashMap<>(resultado);
+        respuestaAlb.put("isBase64Encoded", false);
+        return respuestaAlb;
     }
 
     // Las operaciones sobre el TXT comparten un bloqueo dentro de esta JVM.
